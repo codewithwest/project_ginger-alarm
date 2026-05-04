@@ -1,6 +1,14 @@
 import { app, BrowserWindow, ipcMain, dialog, Tray, Menu, Notification } from 'electron';
 import path from 'path';
 import { autoUpdater } from 'electron-updater';
+import {
+  initDB, getAlarms, addAlarm, deleteAlarm,
+  toggleAlarm, updateAlarm, getTimers, addTimer,
+  deleteTimer, updateTimer, getWorldClocks, addWorldClock,
+  deleteWorldClock, getSettings, updateSettings, addSettings, getSettingsBySyncId
+} from './db';
+import fs from 'fs';
+import { SettingsDTO } from './shared/ipc';
 
 // CLI Arguments Handler
 function handleCLIArgs() {
@@ -46,6 +54,12 @@ function handleCLIArgs() {
 
 let tray: Tray | null = null;
 let mainWindow: BrowserWindow | null = null;
+
+// Development mode flag — used to gate debug logging
+const isDev = process.env.NODE_ENV !== 'production';
+
+// Internal logger: only prints in dev or for genuine errors
+const devLog = (...args: unknown[]): void => { if (isDev) console.log(...args); };
 
 function createTray() {
   try {
@@ -176,14 +190,6 @@ app.on('window-all-closed', () => {
   // Keep running in background/tray
 });
 
-import {
-  initDB, getAlarms, addAlarm, deleteAlarm,
-  toggleAlarm, updateAlarm, getTimers, addTimer,
-  deleteTimer, updateTimer, getWorldClocks, addWorldClock,
-  deleteWorldClock, getSettings, updateSettings, addSettings, getSettingsBySyncId
-} from './db';
-import fs from 'fs';
-import { SettingsDTO } from './shared/ipc';
 
 // Initialize DB immediately
 initDB();
@@ -219,17 +225,17 @@ ipcMain.handle('delete-worldclock', (_event, id) => deleteWorldClock(id));
 
 // Settings DB
 ipcMain.handle('get-settings', () => getSettings());
-console.log('[DEBUG] Attempting to register get-settings-by-sync-id handler');
+console.log('[DEBUG] Attempting to register get-settings-by-sync-id handler — skipped (use devLog)');
 try {
   ipcMain.removeHandler('get-settings-by-sync-id');
 } catch (e) {
   // Ignore if not exists
 }
 ipcMain.handle('get-settings-by-sync-id', (_event, syncId: string) => {
-  console.log('[IPC] get-settings-by-sync-id called with:', syncId);
+  devLog('[IPC] get-settings-by-sync-id called with:', syncId);
   try {
     const result = getSettingsBySyncId(syncId);
-    console.log('[IPC] get-settings-by-sync-id result found:', !!result);
+    devLog('[IPC] get-settings-by-sync-id result found:', !!result);
     return result;
   } catch (error) {
     console.error('[IPC ERROR] get-settings-by-sync-id failed:', error);
@@ -241,7 +247,7 @@ ipcMain.handle(
   (_event, settings: SettingsDTO) => {
     const result = updateSettings(settings.serverUrl, settings.syncId);
     appSettings = { serverUrl: settings.serverUrl, syncId: settings.syncId };
-    console.log('Settings updated and saved to DB:', appSettings);
+    devLog('Settings updated and saved to DB:', appSettings);
     startSyncInterval(); // Restart interval with new settings
     return result;
   }
@@ -276,10 +282,21 @@ const performSync = async (serverUrl: string, syncId: string) => {
 
     const result = await response.json();
 
-    // Merge server data back to local
+    // Merge server data back to local — last-write-wins on matching IDs.
+    // New records are inserted; existing records are updated to match the server.
     if (result.alarms) {
       result.alarms.forEach((alarm: any) => {
-        if (!alarms.find((a: any) => a.id === alarm.id)) {
+        const existing = alarms.find((a: any) => a.id === alarm.id);
+        if (existing) {
+          // Update if any field differs
+          if (
+            existing.time !== alarm.time ||
+            existing.label !== alarm.label ||
+            existing.sound !== alarm.sound
+          ) {
+            updateAlarm(alarm.id, alarm.time, alarm.label, alarm.sound);
+          }
+        } else {
           addAlarm(alarm.time, alarm.label, alarm.sound);
         }
       });
@@ -287,7 +304,16 @@ const performSync = async (serverUrl: string, syncId: string) => {
 
     if (result.timers) {
       result.timers.forEach((timer: any) => {
-        if (!timers.find((t: any) => t.id === timer.id)) {
+        const existing = timers.find((t: any) => t.id === timer.id);
+        if (existing) {
+          if (
+            existing.duration !== timer.duration ||
+            existing.label !== timer.label ||
+            existing.sound !== timer.sound
+          ) {
+            updateTimer(timer.id, timer.duration, timer.label, timer.sound);
+          }
+        } else {
           addTimer(timer.duration, timer.label, timer.sound);
         }
       });
@@ -295,13 +321,15 @@ const performSync = async (serverUrl: string, syncId: string) => {
 
     if (result.worldclocks) {
       result.worldclocks.forEach((clock: any) => {
-        if (!worldclocks.find((c: any) => c.id === clock.id)) {
+        const existing = worldclocks.find((c: any) => c.id === clock.id);
+        if (!existing) {
+          // World clocks have no update path; insert only when missing
           addWorldClock(clock.city, clock.timezone, clock.removable);
         }
       });
     }
 
-    console.log('✓ Sync successful');
+    devLog('✓ Sync successful');
     return { success: true };
   } catch (error: any) {
     // Silently handle network errors - don't spam console
